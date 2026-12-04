@@ -42,9 +42,9 @@ export async function deleteImagesFromCloudinary(urls: string[]): Promise<boolea
   }
 
   try {
-    for (const url of urls) {
+    await Promise.all(urls.map(async (url) => {
       const publicId = getCloudinaryPublicId(url);
-      if (!publicId) continue;
+      if (!publicId) return;
 
       const timestamp = Math.round(new Date().getTime() / 1000);
       // Signature is SHA1 of public_id and timestamp concatenated with api_secret
@@ -57,18 +57,22 @@ export async function deleteImagesFromCloudinary(urls: string[]): Promise<boolea
       formData.append("timestamp", timestamp.toString());
       formData.append("signature", signature);
 
-      const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`, {
-        method: "POST",
-        body: formData,
-      });
+      try {
+        const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`, {
+          method: "POST",
+          body: formData,
+        });
 
-      if (!res.ok) {
-        console.error(`Failed to delete asset ${publicId} from Cloudinary: ${res.statusText}`);
-      } else {
-        const result = await res.json();
-        console.log(`Cloudinary destroy successful for: ${publicId}`, result);
+        if (!res.ok) {
+          console.error(`Failed to delete asset ${publicId} from Cloudinary: ${res.statusText}`);
+        } else {
+          const result = await res.json();
+          console.log(`Cloudinary destroy successful for: ${publicId}`, result);
+        }
+      } catch (err) {
+        console.error(`Network error destroying asset ${publicId}:`, err);
       }
-    }
+    }));
     return true;
   } catch (err) {
     console.error("Error during Cloudinary asset deletion:", err);
@@ -79,27 +83,26 @@ export async function deleteImagesFromCloudinary(urls: string[]): Promise<boolea
 // Server Action to scan and cleanup expired projects (older than 45 days)
 export async function checkAndCleanupExpiredProjects(): Promise<{ cleanedCount: number; success: boolean }> {
   try {
-    const projects = await getAllProjectsForCleanup();
+    const now = new Date();
+    const cutoffDate = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000);
+    // Use ISO string to query against the stored ISO string dates
+    const cutoffDateStr = cutoffDate.toISOString();
+
+    const projects = await getAllProjectsForCleanup(cutoffDateStr);
     if (!projects || projects.length === 0) {
       return { cleanedCount: 0, success: true };
     }
 
-    const now = new Date();
-    const expiryMs = 45 * 24 * 60 * 60 * 1000; // 45 days in milliseconds
     let cleanedCount = 0;
 
-    for (const project of projects) {
-      if (!project.createdAt) continue;
-
-      const projectDate = new Date(project.createdAt);
-      const ageMs = now.getTime() - projectDate.getTime();
-
-      // Check if project is older than 45 days and has photos to clean up
-      if (ageMs > expiryMs && project.photos && project.photos.length > 0) {
+    // Process projects concurrently
+    await Promise.all(projects.map(async (project) => {
+      // Check if project has photos to clean up
+      if (project.photos && project.photos.length > 0) {
         console.log(`Project ${project.id} is older than 45 days. Cleaning up ${project.photos.length} photos.`);
         
         const photoUrls = project.photos.map(p => p.url);
-        // Delete from Cloudinary
+        // Delete from Cloudinary concurrently
         await deleteImagesFromCloudinary(photoUrls);
 
         // Update project in Firestore to clear photos
@@ -112,7 +115,7 @@ export async function checkAndCleanupExpiredProjects(): Promise<{ cleanedCount: 
         await saveProject(updatedProject);
         cleanedCount++;
       }
-    }
+    }));
 
     return { cleanedCount, success: true };
   } catch (err) {
